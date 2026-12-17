@@ -1245,3 +1245,556 @@ def compute_wavevector_deviation_from_1009(
         print("\n" + "#" * 115)
 
     return results
+
+# =======================================================================
+# Addressing Reviewer comments -- analysis scripts
+# These address comment 3 of Reviewer 2
+# =======================================================================
+# Function to generate Rydberg MPO for the disorder analysis
+def onsite_MPO_noise(
+    N,
+    Omega,
+    delta_bulk,
+    boundary_size=0,
+    boundary_type=None,
+    delta_boundary=None,
+    alpha_left=0.0,
+    alpha_right=0.0,
+    noise_sigma=0.0,
+    noise_rng=None,
+    noise_boundary_only=True,
+):
+    """
+    Construct the onsite MPO with optional Gaussian detuning noise.
+
+    Noise is applied after constructing the clean detuning
+    profile and before building the MPO.
+
+    Returns
+    -------
+    H : list
+        Onsite MPO tensors.
+    delta : np.ndarray
+        Actual detuning profile, including noise.
+    """
+    d, D = 2, 2
+    I2 = np.eye(2)
+    n_op = np.array([[0., 0.], [0., 1.]])
+    sigma_x = np.array([[0., 1.], [1., 0.]])
+
+    if N < 1:
+        raise ValueError("N must be positive.")
+    if not 0 <= boundary_size <= N // 2:
+        raise ValueError("Invalid boundary_size.")
+    if not np.isfinite(noise_sigma) or noise_sigma < 0:
+        raise ValueError("noise_sigma must be finite and nonnegative.")
+
+    delta = np.full(N, delta_bulk, dtype=float)
+
+    def make_ramp(start, stop, size, profile):
+        if size <= 0:
+            return np.array([], dtype=float)
+        if size == 1:
+            return np.array([start], dtype=float)
+
+        t = np.linspace(0.0, 1.0, size)
+
+        if profile == "linear":
+            s = t
+        elif profile == "quadratic":
+            s = t**2
+        elif profile == "cubic":
+            s = t**3
+        else:
+            raise ValueError("Invalid ramp profile.")
+
+        return start + (stop - start) * s
+
+    if boundary_size > 0 and boundary_type is not None:
+        btype = boundary_type.lower()
+
+        if btype == "uniform":
+            if delta_boundary is None:
+                raise ValueError("delta_boundary is required.")
+
+            delta[:boundary_size] = delta_boundary
+            delta[-boundary_size:] = delta_boundary
+
+        elif btype in {"linear", "quadratic", "cubic"}:
+            if delta_boundary is None:
+                raise ValueError("delta_boundary is required.")
+
+            delta_left = delta_bulk + alpha_left
+            delta_right = delta_bulk + alpha_right
+
+            delta[:boundary_size] = make_ramp(
+                delta_boundary,
+                delta_left,
+                boundary_size,
+                btype,
+            )
+
+            delta[-boundary_size:] = make_ramp(
+                delta_right,
+                delta_boundary,
+                boundary_size,
+                btype,
+            )
+        else:
+            raise ValueError("Invalid boundary_type.")
+
+    # Add independent, static Gaussian detuning disorder.
+    if noise_sigma > 0:
+        if noise_rng is None:
+            noise_rng = np.random.default_rng()
+
+        if noise_boundary_only:
+            if boundary_size == 0:
+                raise ValueError(
+                    "Boundary noise requires boundary_size > 0."
+                )
+
+            # Draw only the random values actually needed.
+            delta[:boundary_size] += noise_rng.normal(
+                0.0, noise_sigma, boundary_size
+            )
+            delta[-boundary_size:] += noise_rng.normal(
+                0.0, noise_sigma, boundary_size
+            )
+        else:
+            delta += noise_rng.normal(
+                0.0, noise_sigma, N
+            )
+
+    # Construct onsite MPO, preserving original conventions.
+    H = []
+
+    for i in range(N):
+        W = np.zeros((D, d, D, d))
+        W[0, :, 0, :] = I2
+        W[1, :, 1, :] = I2
+        W[1, :, 0, :] = (
+            (Omega / 2) * sigma_x - delta[i] * n_op
+        )
+        H.append(W)
+
+    H[0] = H[0][-1:, :, :, :]
+    H[-1] = H[-1][:, :, 0:1, :]
+
+    return H, delta
+
+# Function to extract a clean-system (initial guess) MPS for further calculations
+def get_clean_mps(
+    all_mps_storage,
+    N,
+    n_edge,
+    Rb_target,
+    scan_key=(0.1, "scaled_minus_minus"),
+    atol=1e-9,
+):
+    """
+    Retrieve a clean optimized MPS at the requested Rb.
+
+    Allows only floating-point matching differences,
+    not arbitrary nearest-neighbor substitution.
+    """
+    mps_dict = all_mps_storage[
+        scan_key
+    ][N][n_edge]
+
+    keys = np.asarray(list(mps_dict.keys()), dtype=float)
+
+    if len(keys) == 0:
+        raise ValueError(
+            f"No saved MPSs for N={N}, n_edge={n_edge}."
+        )
+
+    index = int(np.argmin(np.abs(keys - Rb_target)))
+    Rb_saved = float(keys[index])
+
+    if not np.isclose(
+        Rb_saved, Rb_target, rtol=0.0, atol=atol
+    ):
+        raise KeyError(
+            f"No matching MPS for Rb={Rb_target:.12f}. "
+            f"Closest available Rb={Rb_saved:.12f}."
+        )
+
+    return mps_dict[Rb_saved], Rb_saved
+
+# Function to run DMRG simulations for the disorder analysis
+def dmrg_boundary_noise_sweep(
+    all_mps_storage,
+    N_values,
+    n_edge_dict,
+    alpha_by_N,
+    Rb_target,
+    noise_levels,
+    n_realizations,
+    params,
+    delta_bulk=4.05,
+    delta_boundary=0.2,
+    Omega=1.0,
+    bond_dim=250,
+    N_sweeps=10,
+    scan_key=(0.1, "scaled_minus_minus"),
+    seed=12345,
+    save_path=None,
+):
+    """
+    Boundary detuning noise study with fixed bulk size.
+
+    Storage:
+        results[N][n_edge][sigma][realization]
+
+    Each realization is initialized independently from
+    the corresponding clean optimized MPS.
+
+    The interaction MPO is reused for each N.
+
+    Parameters
+    ----------
+    alpha_by_N : dict
+        Positive mismatch magnitudes for each chain.
+        The actual signed mismatches are (-alpha, -alpha).
+
+    save_path : str or None
+        Optional pickle path. Results are checkpointed
+        after each noise level.
+
+    Returns
+    -------
+    results : dict
+        DMRG observables, noisy profiles, and metadata.
+    mps_results : dict
+        Optimized MPSs for every disorder realization.
+    """
+    # Random seed for picking noise level
+    rng = np.random.default_rng(seed)
+
+    # Initialization
+    results = {}
+    mps_results = {}
+    noise_levels = [float(x) for x in noise_levels]
+
+    if any(not np.isfinite(x) or x < 0 for x in noise_levels):
+        raise ValueError("Noise levels must be finite and >= 0.")
+
+    if n_realizations < 1:
+        raise ValueError("n_realizations must be >= 1.")
+
+    if save_path is not None:
+        save_path = Path(save_path)
+
+    for N in N_values:
+
+        n_edge = n_edge_dict[N]
+        if isinstance(n_edge, (list, tuple)):
+            if len(n_edge) != 1:
+                raise ValueError(
+                    f"Expected one boundary size for N={N}."
+                )
+            n_edge = n_edge[0]
+
+        n_edge = int(n_edge)
+        N_bulk = N - 2 * n_edge
+
+        if N_bulk != 73:
+            raise ValueError(
+                f"N={N}, n_edge={n_edge}: "
+                f"expected N_bulk=73, got {N_bulk}."
+            )
+
+        alpha_N = float(alpha_by_N[N])
+
+        # Retrieve the corresponding clean MPS.
+        mps_clean, Rb_used = get_clean_mps(
+            all_mps_storage=all_mps_storage,
+            N=N,
+            n_edge=n_edge,
+            Rb_target=Rb_target,
+            scan_key=scan_key,
+        )
+
+        # --------------------------------------------
+        # Construct interaction MPO once for this N.
+        # --------------------------------------------
+        n_exp = 20 if Rb_used <= 2.4 else 24
+
+        A_list = params[(n_exp, N)]["A"]
+        b_list = params[(n_exp, N)]["b"]
+
+        W_int = single_site_interaction_MPO_clean(
+            A_list,
+            b_list,
+            Rb_used,
+        )
+
+        H_int = build_interaction_chain_from_Wtensor_corrected(
+            W_int,
+            N,
+        )
+
+        # Clean reference density profile.
+        rho_clean = np.asarray(
+            get_per_site_excitation_densities(
+                mps_clean, N
+            ),
+            dtype=float,
+        ).copy()
+
+        bulk_slice = slice(n_edge, N - n_edge - 1)
+
+        results[N] = {n_edge: {}}
+        mps_results[N] = {n_edge: {}}
+
+        print("\n" + "=" * 90)
+        print(
+            f"N={N}, n_edge={n_edge}, "
+            f"N_bulk={N_bulk}, Rb={Rb_used:.10f}"
+        )
+        print(
+            f"alpha_left=alpha_right={-alpha_N:.8f}"
+        )
+        print("=" * 90)
+
+        # Running calculations as a function of boundary ..
+        # subsystem size and noise level
+        for sigma in noise_levels:
+            results[N][n_edge][sigma] = {}
+            mps_results[N][n_edge][sigma] = {}
+
+            # Only one clean reference is needed.
+            n_runs = 1 if sigma == 0 else n_realizations
+
+            for realization in range(n_runs):
+                # ------------------------------------
+                # Construct noisy onsite Hamiltonian.
+                # ------------------------------------
+                H_onsite, delta_profile = onsite_MPO(
+                    N=N,
+                    Omega=Omega,
+                    delta_bulk=delta_bulk,
+                    boundary_size=n_edge,
+                    boundary_type="linear",
+                    delta_boundary=delta_boundary,
+                    alpha_left=-alpha_N,
+                    alpha_right=-alpha_N,
+                    noise_sigma=sigma,
+                    noise_rng=rng,
+                    noise_boundary_only=True,
+                )
+
+                H_full = add_mpos_clean(
+                    H_onsite,
+                    H_int,
+                )
+
+                # ------------------------------------
+                # Independent clean-MPS warm start.
+                # ------------------------------------
+                energy_trace, mps_final, entropy_final = (
+                    fDMRG_1site_GS_OBC_warm_start(
+                        H_full,
+                        bond_dim,
+                        N_sweeps,
+                        M_init=copy.deepcopy(mps_clean),
+                    )
+                )
+
+                rho = np.asarray(
+                    get_per_site_excitation_densities(
+                        mps_final, N
+                    ),
+                    dtype=float,
+                ).copy()
+
+                # Bulk density-profile deviation.
+                D_rho = float(np.sqrt(np.mean(
+                    (
+                        rho[bulk_slice]
+                        - rho_clean[bulk_slice]
+                    ) ** 2
+                )))
+
+                results[N][n_edge][sigma][realization] = {
+                    "N": N,
+                    "n_edge": n_edge,
+                    "N_bulk": N_bulk,
+                    "Rb": Rb_used,
+                    "sigma": sigma,
+                    "realization": realization,
+                    "delta_bulk": delta_bulk,
+                    "delta_boundary": delta_boundary,
+                    "alpha_left": -alpha_N,
+                    "alpha_right": -alpha_N,
+                    "delta_profile": delta_profile.copy(),
+                    "density_profile": rho,
+                    "density_clean": rho_clean.copy(),
+                    "D_rho": D_rho,
+                    "energy": float(energy_trace[-1]),
+                    "energy_trace": np.asarray(
+                        energy_trace
+                    ).copy(),
+                    "entropy": float(entropy_final),
+                    "bond_dim": bond_dim,
+                    "N_sweeps": N_sweeps,
+                }
+
+                mps_results[N][n_edge][sigma][
+                    realization
+                ] = mps_final
+
+                print(
+                    f"N={N:3d} | "
+                    f"n_edge={n_edge:2d} | "
+                    f"sigma={sigma:.3f} | "
+                    f"realization={realization + 1}/{n_runs} | "
+                    f"E={energy_trace[-1]:.8f} | "
+                    f"D_rho={D_rho:.8f}"
+                )
+
+            # Optional checkpoint after each noise level.
+            if save_path is not None:
+                save_path.parent.mkdir(
+                    parents=True, exist_ok=True
+                )
+
+                checkpoint = {
+                    "results": results,
+                    "mps_results": mps_results,
+                    "Rb_target": Rb_target,
+                    "noise_levels": noise_levels,
+                    "seed": seed,
+                }
+
+                temporary_path = save_path.with_name(
+                    save_path.name + ".tmp"
+                )
+
+                with open(temporary_path, "wb") as f:
+                    pickle.dump(
+                        checkpoint,
+                        f,
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+
+                temporary_path.replace(save_path)
+
+        # Print when DMRG simulations for all N are completed
+        print(f"\nCompleted N={N}.")
+
+    return results, mps_results
+
+# Function to summarize different noise-level results
+def summarize_boundary_noise_results(results):
+    """
+    Summarize disorder-averaged bulk density deviations.
+
+    Returns a pandas DataFrame with one row per
+    (N, n_edge, sigma) combination.
+    """
+    rows = []
+
+    # Summarizing results as a function of chain length
+    for N, edge_data in results.items():
+        for n_edge, sigma_data in edge_data.items():
+            for sigma, realization_data in sigma_data.items():
+
+                D_values = np.array([
+                    entry["D_rho"]
+                    for entry in realization_data.values()
+                ])
+
+                rows.append({
+                    "N": N,
+                    "n_edge": n_edge,
+                    "sigma": sigma,
+                    "D_rho_mean": np.mean(D_values),
+                    "D_rho_std": (
+                        np.std(D_values, ddof=1)
+                        if len(D_values) > 1 else 0.0
+                    ),
+                    "n_realizations": len(D_values),
+                })
+
+    return pd.DataFrame(rows).sort_values(
+        ["N", "sigma"]
+    ).reset_index(drop=True)
+
+# =====================================================
+# Addressing comment 3 of Reviewer 1
+# Here, we determine (m, \Lambda) ordered pairs as a ..
+# .. function of R_b
+# =====================================================
+def compute_phase_modulation(q, N_bulk, m_allowed=None, tol=1e-10):
+    """
+    Compute the integer-quantization mode m and phase modulation Lambda
+    associated with a normalized bulk wavevector q = k/(2*pi).
+
+    The decomposition is based on
+
+        q = (m + Lambda/(2*pi)) / (N_bulk - 1),
+
+    subject to Lambda in [-pi, pi].
+
+    Parameters
+    ----------
+    q : float
+        Normalized bulk wavevector k/(2*pi).
+
+    N_bulk : int
+        Number of sites in the bulk subsystem.
+
+    m_allowed : array-like of int, optional
+        Allowed integer-quantization modes. If None, the nearest
+        integer is determined automatically without restrictions.
+
+    tol : float, optional
+        Numerical tolerance for the phase-modulation constraint.
+
+    Returns
+    -------
+    m : int
+        Integer-quantization mode.
+
+    Lambda : float
+        Phase modulation in radians.
+
+    Raises
+    ------
+    ValueError
+        If no feasible decomposition exists within the allowed modes.
+    """
+
+    if N_bulk <= 1:
+        raise ValueError("N_bulk must be greater than 1.")
+
+    if not np.isfinite(q):
+        raise ValueError("q must be finite.")
+
+    # Effective mode number
+    X = (N_bulk - 1) * q
+
+    # Identify the nearest integer-quantization mode
+    if m_allowed is None:
+        m = int(np.rint(X))
+    else:
+        m_allowed = np.asarray(m_allowed, dtype=int)
+
+        if m_allowed.size == 0:
+            raise ValueError("m_allowed must not be empty.")
+
+        m = int(m_allowed[np.argmin((X - m_allowed)**2)])
+
+    # Compute phase modulation
+    Lambda = 2 * np.pi * (X - m)
+
+    # Check feasibility
+    if abs(Lambda) > np.pi + tol:
+        raise ValueError(
+            f"No feasible decomposition for q={q:.8f}, "
+            f"N_bulk={N_bulk}, m={m}."
+        )
+
+    return m, Lambda
